@@ -81,6 +81,49 @@ class ScraperTests(unittest.TestCase):
                 ],
             )
 
+    def test_request_options_normalizes_raw_vn_proxy(self):
+        with patch.object(scraper, "VN_PROXY", "proxy.test:8080:user:pass"):
+            self.assertEqual(
+                scraper.request_options(),
+                {"proxies": {
+                    "http": "http://user:pass@proxy.test:8080",
+                    "https": "http://user:pass@proxy.test:8080",
+                }},
+            )
+
+    def test_mask_proxy_hides_credentials(self):
+        self.assertEqual(
+            scraper.mask_proxy("http://user:pass@proxy.test:8080"),
+            "http://proxy.test:8080",
+        )
+
+    def test_select_working_proxy_falls_back_to_socks(self):
+        calls = []
+
+        def fake_request(session):
+            calls.append(scraper.ACTIVE_PROXY_URL)
+            if scraper.ACTIVE_PROXY_URL.startswith("http://"):
+                raise RuntimeError("blocked")
+            return {"data": {"items": [{"id": "1"}]}}
+
+        with patch.object(scraper, "VN_PROXY", "proxy.test:8080:user:pass"), \
+             patch.object(scraper, "ACTIVE_PROXY_URL", None), \
+             patch.object(scraper, "ensure_socks_support"), \
+             patch.object(scraper, "block_highlight_request", side_effect=fake_request):
+            scraper.select_working_proxy(Mock())
+            self.assertEqual(scraper.ACTIVE_PROXY_URL, "socks5://user:pass@proxy.test:8080")
+        self.assertEqual(len(calls), 2)
+
+    def test_select_working_proxy_fails_when_no_items(self):
+        with patch.object(scraper, "VN_PROXY", "proxy.test:8080:user:pass"), \
+             patch.object(scraper, "ACTIVE_PROXY_URL", None), \
+             patch.object(scraper, "ensure_socks_support"), \
+             patch.object(scraper, "block_highlight_request",
+                          return_value={"data": {"items": []}}):
+            with self.assertRaisesRegex(RuntimeError, "No working VN proxy"):
+                scraper.select_working_proxy(Mock())
+
+
     def test_block_items_parser_extracts_events(self):
         payload = {
             "data": {
