@@ -604,6 +604,28 @@ def build_playlist(
         LOGGER.warning("FPT Play data request unavailable; keeping existing playlist: %s", exc)
         raise RuntimeError("FPT Play data request failed; playlist was not replaced") from exc
 
+    # --- DEBUG: chẩn đoán vì sao không có sự kiện ---
+    _data = block_payload.get("data") if isinstance(block_payload, dict) else None
+    _raw = _data.get("items") if isinstance(_data, dict) else None
+    LOGGER.info(
+        "DEBUG payload keys=%s",
+        list(block_payload) if isinstance(block_payload, dict) else type(block_payload),
+    )
+    if isinstance(block_payload, dict):
+        LOGGER.info(
+            "DEBUG status=%s msg=%s",
+            block_payload.get("status"),
+            block_payload.get("msg") or block_payload.get("message"),
+        )
+    LOGGER.info("DEBUG raw items=%s", len(_raw) if isinstance(_raw, list) else _raw)
+    if isinstance(_raw, list) and _raw:
+        LOGGER.info("DEBUG first item keys=%s", list(_raw[0]))
+        LOGGER.info(
+            "DEBUG first item types=%s",
+            [(i.get("type"), i.get("stream_type")) for i in _raw[:5]],
+        )
+    # --- hết DEBUG ---
+
     events = find_block_items(block_payload)
 
     LOGGER.info("Found %d FPT Play event items", len(events))
