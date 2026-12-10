@@ -218,31 +218,46 @@ def api_request(
         raise RuntimeError(f"{label} returned invalid JSON") from exc
 
 
+def normalize_proxy_url(raw_proxy: str) -> str:
+    """Accept host:port, host:port:user:pass or a full URL; return a URL."""
+    raw_proxy = raw_proxy.strip()
+    if "://" in raw_proxy:
+        return raw_proxy
+    parts = raw_proxy.split(":")
+    if len(parts) == 4 and parts[1].isdigit():
+        host, port, username, password = parts
+        return (
+            f"http://{quote(username, safe='')}:{quote(password, safe='')}"
+            f"@{host}:{port}"
+        )
+    return f"http://{raw_proxy}"
+
+
+def mask_proxy(proxy_url: str | None) -> str:
+    """Describe a proxy for logs without leaking credentials."""
+    if not proxy_url:
+        return "none"
+    parsed = urlparse(proxy_url)
+    return f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"
+
+
 def request_options() -> dict[str, Any]:
     """Return proxy options for every outbound request when configured."""
-    proxy = ACTIVE_PROXY_URL or VN_PROXY or os.environ.get("VN_PROXY")
+    proxy = ACTIVE_PROXY_URL
     if not proxy:
-        return {}
+        raw_proxy = VN_PROXY or os.environ.get("VN_PROXY")
+        if not raw_proxy or not raw_proxy.strip():
+            return {}
+        proxy = normalize_proxy_url(raw_proxy)
     return {"proxies": {"http": proxy, "https": proxy}}
 
 
 def configured_proxy_urls() -> list[str | None]:
     """Return HTTP first, then SOCKS5, preserving proxy credentials."""
     raw_proxy = VN_PROXY or os.environ.get("VN_PROXY")
-    if not raw_proxy:
+    if not raw_proxy or not raw_proxy.strip():
         return [None]
-    raw_proxy = raw_proxy.strip()
-    if "://" not in raw_proxy:
-        parts = raw_proxy.split(":")
-        if len(parts) == 4 and parts[1].isdigit():
-            host, port, username, password = parts
-            raw_proxy = (
-                f"http://{quote(username, safe='')}:{quote(password, safe='')}"
-                f"@{host}:{port}"
-            )
-        else:
-            raw_proxy = f"http://{raw_proxy}"
-    parsed = urlparse(raw_proxy)
+    parsed = urlparse(normalize_proxy_url(raw_proxy))
     http_url = urlunparse(parsed._replace(scheme="http"))
     socks_url = urlunparse(parsed._replace(scheme="socks5"))
     return list(dict.fromkeys((http_url, socks_url)))
@@ -593,6 +608,40 @@ def atomic_write(path: Path, content: str) -> None:
     temporary.replace(path)
 
 
+def select_working_proxy(session: requests.Session) -> None:
+    """Probe HTTP then SOCKS5 and keep the first proxy that returns events."""
+    global ACTIVE_PROXY_URL
+    candidates = configured_proxy_urls()
+    if candidates == [None]:
+        LOGGER.info("No VN_PROXY configured; connecting directly")
+        return
+
+    errors: list[str] = []
+    for candidate in candidates:
+        label = mask_proxy(candidate)
+        ACTIVE_PROXY_URL = candidate
+        try:
+            if candidate and candidate.startswith("socks"):
+                ensure_socks_support()
+            payload = block_highlight_request(session)
+        except (FptApiError, requests.RequestException, RuntimeError) as exc:
+            LOGGER.warning("Proxy %s failed: %s", label, exc)
+            errors.append(f"{label}: {exc}")
+            continue
+        data = payload.get("data") if isinstance(payload, Mapping) else None
+        items = data.get("items") if isinstance(data, Mapping) else None
+        if isinstance(items, list) and items:
+            LOGGER.info("Using proxy %s (%d items)", label, len(items))
+            return
+        LOGGER.warning("Proxy %s connected but FPT returned no items", label)
+        errors.append(f"{label}: connected but no items (IP may not be Vietnamese)")
+
+    ACTIVE_PROXY_URL = None
+    raise RuntimeError(
+        "No working VN proxy. Details: " + " | ".join(errors)
+    )
+
+
 def build_playlist(
     session: requests.Session,
     *,
@@ -723,6 +772,7 @@ def main() -> None:
     with requests.Session() as session:
         session.headers.update(REQUEST_HEADERS)
         session.mount("https://", HTTPAdapter(max_retries=retry))
+        select_working_proxy(session)
         playlist = build_playlist(
             session,
             user_token=user_token if use_user_token else None,
